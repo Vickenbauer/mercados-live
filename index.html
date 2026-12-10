@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mercados en vivo</title>
+<style>
+  :root{--bg:#0b0d10;--card:#13171c;--line:#222932;--txt:#e9eef3;--mut:#87939f;--up:#22c55e;--down:#ef4444}
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%;background:var(--bg);color:var(--txt);font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  body{display:flex;flex-direction:column;padding:2vmin;gap:2vmin}
+  header{display:flex;justify-content:space-between;align-items:center;color:var(--mut);font-size:clamp(12px,1.5vmin,16px);gap:1em}
+  header .left{display:flex;gap:1.2em;align-items:center}
+  #clock{color:var(--txt);font-variant-numeric:tabular-nums;font-weight:600}
+  .grid{flex:1;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr 1fr;gap:2vmin;min-height:0}
+  @media (max-aspect-ratio:1/1){.grid{grid-template-columns:1fr;grid-template-rows:repeat(4,1fr)}}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:18px;position:relative;overflow:hidden}
+  .content{position:relative;z-index:1;height:100%;display:flex;flex-direction:column;padding:2.6vmin 3vmin}
+  .top{display:flex;justify-content:space-between;align-items:flex-start;gap:1em}
+  .name{font-size:clamp(15px,2.4vmin,28px);font-weight:650}
+  .sub{color:var(--mut);font-size:clamp(11px,1.4vmin,15px);margin-top:.25em}
+  .status{font-size:clamp(10px,1.3vmin,14px);color:var(--mut);display:flex;align-items:center;gap:.45em;white-space:nowrap}
+  .dot{width:.62em;height:.62em;border-radius:50%;background:#4b5560}
+  .dot.live{background:var(--up);box-shadow:0 0 10px var(--up);animation:pulse 2s infinite}
+  @keyframes pulse{50%{opacity:.45}}
+  .price{margin-top:auto;font-variant-numeric:tabular-nums;font-size:clamp(30px,7.5vmin,104px);font-weight:750;letter-spacing:-.025em;line-height:1;transition:color .7s}
+  .chg{font-variant-numeric:tabular-nums;font-size:clamp(13px,2.3vmin,26px);font-weight:600;margin-top:.35em}
+  .chg small{color:var(--mut);font-weight:500;margin-left:.4em;font-size:.7em}
+  .up{color:var(--up)} .down{color:var(--down)}
+  .card.f-up .price{color:var(--up);transition:none} .card.f-down .price{color:var(--down);transition:none}
+  svg.spark{position:absolute;inset:auto 0 0 0;width:100%;height:55%;pointer-events:none}
+  button{background:none;border:1px solid var(--line);color:var(--mut);border-radius:8px;padding:.35em .8em;cursor:pointer;font:inherit}
+  button:hover{color:var(--txt)} button.on{color:var(--up);border-color:var(--up)}
+</style>
+</head>
+<body>
+<header>
+  <div class="left"><span id="clock">--:--:--</span><span id="note">Conectando…</span></div>
+  <div class="left">
+    <button id="wake" title="Evita que la pantalla se apague">Pantalla siempre encendida</button>
+    <button id="fs">Pantalla completa</button>
+  </div>
+</header>
+
+<main class="grid">
+  <section class="card" id="btc"></section>
+  <section class="card" id="gold"></section>
+  <section class="card" id="spx"></section>
+  <section class="card" id="googl"></section>
+</main>
+
+<script>
+const ASSETS = {
+  btc:   {name:'Bitcoin',     sub:'BTC / USD · Coinbase',        prefix:'$', dec:2, chgLabel:'24 h'},
+  gold:  {name:'Oro',         sub:'USD / onza · futuros COMEX',  prefix:'$', dec:2, chgLabel:'hoy'},
+  spx:   {name:'S&P 500',     sub:'Índice · puntos',             prefix:'',  dec:2, chgLabel:'hoy'},
+  googl: {name:'Alphabet',    sub:'GOOGL · NASDAQ',              prefix:'$', dec:2, chgLabel:'hoy'},
+};
+const S = {}; // estado: price, ref, series, live
+
+const nf = (n,d) => n==null||!isFinite(n) ? '—' : n.toLocaleString('es-ES',{minimumFractionDigits:d,maximumFractionDigits:d});
+
+// --- Montaje de tarjetas ---
+for (const [id,a] of Object.entries(ASSETS)) {
+  S[id] = {price:null, ref:null, series:[], live:false};
+  document.getElementById(id).innerHTML = `
+    <svg class="spark" viewBox="0 0 100 100" preserveAspectRatio="none">
+      <defs><linearGradient id="g-${id}" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="currentColor" stop-opacity=".28"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/>
+      </linearGradient></defs>
+      <path class="area" fill="url(#g-${id})"/><path class="line" fill="none" stroke="currentColor" stroke-width="2" vector-effect="non-scaling-stroke" stroke-opacity=".7"/>
+    </svg>
+    <div class="content">
+      <div class="top">
+        <div><div class="name">${a.name}</div><div class="sub">${a.sub}</div></div>
+        <div class="status"><span class="dot"></span><span class="st">—</span></div>
+      </div>
+      <div class="price">—</div>
+      <div class="chg">&nbsp;</div>
+    </div>`;
+}
+
+function render(id){
+  const a = ASSETS[id], s = S[id], el = document.getElementById(id);
+  el.querySelector('.price').textContent = s.price==null ? '—' : a.prefix + nf(s.price, a.dec);
+  const chgEl = el.querySelector('.chg');
+  if (s.price!=null && s.ref) {
+    const d = s.price - s.ref, p = d / s.ref * 100, sign = d>=0 ? '+' : '';
+    chgEl.className = 'chg ' + (d>=0 ? 'up' : 'down');
+    chgEl.innerHTML = `${sign}${nf(d,a.dec)} (${sign}${nf(p,2)} %)<small>${a.chgLabel}</small>`;
+  }
+  el.querySelector('.dot').classList.toggle('live', s.live);
+  el.querySelector('.st').textContent = s.live ? 'En vivo' : (id==='btc' ? 'Reconectando' : 'Mercado cerrado');
+  drawSpark(id);
+}
+
+function drawSpark(id){
+  const s = S[id], svg = document.querySelector(`#${id} svg.spark`);
+  const pts = s.series.slice();
+  if (s.price!=null && pts.length) pts[pts.length-1] = s.price;
+  if (pts.length < 2) return;
+  let mn = Math.min(...pts), mx = Math.max(...pts); if (mx===mn) { mx+=1; mn-=1; }
+  const xy = pts.map((v,i)=>[i/(pts.length-1)*100, 95 - (v-mn)/(mx-mn)*80]);
+  const line = 'M' + xy.map(p=>p[0].toFixed(2)+','+p[1].toFixed(2)).join('L');
+  svg.querySelector('.line').setAttribute('d', line);
+  svg.querySelector('.area').setAttribute('d', line + 'L100,100L0,100Z');
+  svg.style.color = (s.ref ? s.price>=s.ref : pts.at(-1)>=pts[0]) ? 'var(--up)' : 'var(--down)';
+}
+
+function setPrice(id, price){
+  const s = S[id], el = document.getElementById(id);
+  if (s.price!=null && price!==s.price) {
+    el.classList.remove('f-up','f-down'); void el.offsetWidth;
+    el.classList.add(price>s.price ? 'f-up' : 'f-down');
+    clearTimeout(s.t); s.t = setTimeout(()=>el.classList.remove('f-up','f-down'), 350);
+  }
+  s.price = price;
+  render(id);
+}
+
+// --- Bitcoin: WebSocket en tiempo real (Coinbase, con Binance de respaldo) ---
+let btcFails = 0;
+function connectBTC(){
+  const useBinance = btcFails % 2 === 1;
+  const ws = new WebSocket(useBinance
+    ? 'wss://stream.binance.com:9443/ws/btcusdt@ticker'
+    : 'wss://ws-feed.exchange.coinbase.com');
+  let alive = false;
+  ws.onopen = () => {
+    if (!useBinance) ws.send(JSON.stringify({type:'subscribe', product_ids:['BTC-USD'], channels:['ticker']}));
+  };
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    let price, ref;
+    if (useBinance) { price = +m.c; ref = +m.o; }
+    else { if (m.type!=='ticker') return; price = +m.price; ref = +m.open_24h; }
+    if (!isFinite(price)) return;
+    alive = true; btcFails = 0;
+    S.btc.live = true; S.btc.ref = ref;
+    setPrice('btc', price);
+  };
+  ws.onerror = () => ws.close();
+  ws.onclose = () => {
+    if (!alive) btcFails++;
+    S.btc.live = false; render('btc');
+    setTimeout(connectBTC, 3000);
+  };
+}
+
+async function loadBtcHistory(){
+  try {
+    const r = await fetch('https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=900');
+    const c = await r.json(); // [time, low, high, open, close, vol], más reciente primero
+    S.btc.series = c.slice(0,96).reverse().map(x=>x[4]);
+  } catch(e) {}
+  render('btc');
+}
+// añade un punto al sparkline de BTC cada 15 min
+setInterval(()=>{ if (S.btc.price!=null){ S.btc.series.push(S.btc.price); if (S.btc.series.length>96) S.btc.series.shift(); } }, 15*60*1000);
+
+// --- Oro, S&P 500, Alphabet: polling a /api/quotes cada 5 s ---
+let lastOk = 0;
+async function pollQuotes(){
+  try {
+    const r = await fetch('/api/quotes', {cache:'no-store'});
+    const j = await r.json();
+    for (const id of ['gold','spx','googl']) {
+      const q = j[id]; if (!q || q.price==null) continue;
+      S[id].ref = q.prevClose; S[id].series = q.series || []; S[id].live = !!q.live;
+      setPrice(id, q.price);
+    }
+    lastOk = Date.now();
+  } catch(e) {}
+}
+
+// --- Cabecera: reloj, estado, wake lock, pantalla completa ---
+setInterval(()=>{
+  const now = new Date();
+  document.getElementById('clock').textContent = now.toLocaleTimeString('es-ES');
+  const ago = lastOk ? Math.round((Date.now()-lastOk)/1000) : null;
+  document.getElementById('note').textContent =
+    ago==null ? 'Conectando…' : (ago < 15 ? 'Actualizado' : `Sin datos de bolsa hace ${ago} s`);
+}, 1000);
+
+let wakeLock = null;
+const wakeBtn = document.getElementById('wake');
+wakeBtn.onclick = async () => {
+  try {
+    if (wakeLock) { await wakeLock.release(); wakeLock = null; }
+    else { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release',()=>{ if(!document.hidden){wakeLock=null;wakeBtn.classList.remove('on');} }); }
+    wakeBtn.classList.toggle('on', !!wakeLock);
+  } catch(e) { wakeBtn.textContent = 'No soportado'; }
+};
+document.addEventListener('visibilitychange', async ()=>{
+  if (!document.hidden && wakeBtn.classList.contains('on')) { try{ wakeLock = await navigator.wakeLock.request('screen'); }catch(e){} }
+});
+document.getElementById('fs').onclick = () =>
+  document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+
+// --- Arranque ---
+loadBtcHistory();
+connectBTC();
+pollQuotes();
+setInterval(pollQuotes, 5000);
+</script>
+</body>
+</html>
